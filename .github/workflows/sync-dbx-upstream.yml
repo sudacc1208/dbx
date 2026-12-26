@@ -1,0 +1,24 @@
+name: Sync DBX upstream
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-dbx-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'sudacc1208/dbx' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge upstream main into the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST repos/sudacc1208/dbx/merge-upstream -f branch=main
