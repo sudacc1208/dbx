@@ -14,6 +14,7 @@ import { createStatementGutterMarkerDom } from "@/lib/editor/codemirrorStatement
 import { compareSqlCompletions } from "@/lib/editor/sqlCompletionPresentation";
 import { currentStatementFrameLayer } from "@/lib/editor/codemirrorCurrentStatementFrameLayer";
 import { createSqlAliasHighlights } from "@/lib/editor/codemirrorSqlAliasHighlights";
+import { createSqlAliasRenameHighlightExtension } from "@/lib/editor/codemirrorSqlAliasRename";
 import { createSqlFunctionHighlight } from "@/lib/editor/codemirrorSqlFunctionHighlight";
 import { elasticsearchLanguage } from "@/lib/elasticsearch/elasticsearchLanguage";
 import { createDbxCodeMirrorSqlDialect, sqlRegionDialectSpec, supportsQueryEditorSqlLanguage } from "@/lib/editor/codemirrorSqlDialect";
@@ -556,6 +557,7 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
         "data-sql-token": "schema",
       },
     }),
+    unusedOutput: Decoration.mark({ class: "cm-sql-unused-output" }),
     alias: Decoration.mark({
       class: "cm-sql-table-alias",
       attributes: {
@@ -744,7 +746,8 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
                 chars += length;
               }
 
-              const allRanges = windows.flatMap((window) => window.spans);
+              // A bounded window may omit a later reference in the same statement.
+              const allRanges = windows.flatMap((window) => (window.from === 0 && window.to === sql.length ? window.spans : window.spans.filter((span) => span.kind !== "unusedOutput")));
               const ranges = !shouldPrewarmFullDocument && allRanges.length > MAX_SQL_SEMANTIC_HIGHLIGHT_SPANS ? allRanges.filter((span) => currentView.visibleRanges.some((visible) => span.end > visible.from && span.start < visible.to)).slice(0, MAX_SQL_SEMANTIC_HIGHLIGHT_SPANS) : allRanges;
               return Decoration.set(
                 ranges.map((range) => semanticHighlightMarks[range.kind].range(range.start, range.end)),
@@ -756,6 +759,7 @@ export function configureQueryEditorSqlExtensions(options: QueryEditorSqlExtensi
         },
         { decorations: (value) => value.decorations },
       ),
+      createSqlAliasRenameHighlightExtension(),
       sqlSemanticHighlightTheme(EditorView),
       sqlFunctionHighlightPlugin,
       shellLineCommentTheme(EditorView),
