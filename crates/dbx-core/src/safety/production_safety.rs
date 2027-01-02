@@ -362,6 +362,20 @@ fn sql_database_scope_is_disallowed(
     allowed_databases: &[String],
     static_postgres_query: bool,
 ) -> bool {
+    if *db_type == DatabaseType::InfluxDb {
+        use crate::query_execution_sql::influxql::{read_scope, ReadScope};
+
+        // Database names in InfluxQL are case-sensitive. A two-part source
+        // identifies a retention policy on the current database.
+        if let Some(scope) = read_scope(sql) {
+            return match scope {
+                ReadScope::Server => true,
+                ReadScope::Databases(names) => {
+                    names.into_iter().any(|db| !allowed_databases.iter().any(|name| name == db))
+                }
+            };
+        }
+    }
     let allowed = allowed_databases
         .iter()
         .map(|database| normalize_database_name(database))

@@ -4,6 +4,8 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::models::connection::DatabaseType;
 
+pub mod influxql;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExplainFormat {
@@ -986,6 +988,11 @@ fn is_postgresql_family_database(database_type: DatabaseType) -> bool {
 /// Detects write-capable syntax that otherwise looks like a read query and is
 /// interpreted differently depending on the database dialect.
 pub fn has_dialect_specific_write(sql: &str, database_type: DatabaseType) -> bool {
+    if database_type == DatabaseType::InfluxDb {
+        // Inspect the original request before SQL splitting can mistake
+        // InfluxQL regex contents for comments. Both risk checks call here.
+        return influxql::read_scope(sql).is_none();
+    }
     let statements = crate::sql::split_sql_statements_for_database(sql, database_type);
     statements.iter().any(|statement| has_dialect_specific_write_statement(statement, database_type))
 }
@@ -3218,6 +3225,29 @@ mod tests {
                     "expected read-only SQL for {database_type:?}: {sql}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn influxql_risk_and_write_checks_agree() {
+        use crate::sql_risk::{classify_sql_risk_for_database, SqlRisk};
+
+        for (sql, read_only) in [
+            ("SELECT mean(value) FROM cpu WHERE host =~ /web.*/", true),
+            ("SELECT 1.0 / 2 FROM cpu", true),
+            (r#"SELECT "into" FROM cpu WHERE tag = 'on;into'"#, true),
+            ("SHOW CONTINUOUS QUERIES", true),
+            ("SHOW MEASUREMENTS ON metrics", true),
+            ("SELECT 1.0INTO rollup FROM cpu WHERE host =~ /web/", false),
+            ("SELECT mean(value) INTO rollup FROM cpu", false),
+            ("SELECT /usage--.*/ iNtO rollup FROM cpu", false),
+            (r#"from(bucket: "metrics") |> to(bucket: "other")"#, false),
+            ("SELECT * FROM cpu; DROP MEASUREMENT cpu", false),
+            ("SELECT * FROM cpu WHERE host = 'unfinished", false),
+        ] {
+            let db = DatabaseType::InfluxDb;
+            assert_eq!(is_write_sql_for_database(sql, db), !read_only, "{sql}");
+            assert_eq!(classify_sql_risk_for_database(sql, db) == Ok(SqlRisk::ReadOnly), read_only, "{sql}");
         }
     }
 

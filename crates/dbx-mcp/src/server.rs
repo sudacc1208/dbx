@@ -3558,12 +3558,6 @@ impl DbxMcpServer {
                     ),
                 );
             }
-            if connection.db_type == DatabaseType::InfluxDb && !is_read_only_influxql(&sql) {
-                return tool_error(
-                    "READ_ONLY_QUERY_REJECTED",
-                    "Use a single InfluxQL SELECT without INTO or a SHOW query for the selected database.",
-                );
-            }
             if let Err(error) =
                 dbx_core::query::read_only_gate::require_single_read_only_statement(&sql, connection.db_type)
             {
@@ -7974,62 +7968,6 @@ fn supports_read_only_sql_query(database_type: DatabaseType) -> bool {
             database_type,
             DatabaseType::Salesforce | DatabaseType::Plugin | DatabaseType::MessageQueue | DatabaseType::Mqtt
         )
-}
-
-/// The InfluxDB driver also accepts Flux, and InfluxQL SELECT INTO writes
-/// a measurement. Only allow reads scoped to the requested database here.
-/// SHOW DATABASES is handled separately by the scoped discovery path.
-fn is_read_only_influxql(sql: &str) -> bool {
-    use dbx_core::sql::{starts_with_executable_sql_keyword, starts_with_executable_sql_keyword_sequence};
-    use sqlparser::{
-        dialect::GenericDialect,
-        tokenizer::{Token, Tokenizer},
-    };
-
-    if sql.contains("|>") {
-        return false;
-    }
-    if is_database_discovery_sql(sql) {
-        return true;
-    }
-
-    let forbidden = if starts_with_executable_sql_keyword(sql, &["SELECT"]) {
-        "INTO"
-    } else if ["MEASUREMENTS", "SERIES", "FIELD", "TAG", "RETENTION"]
-        .iter()
-        .any(|kind| starts_with_executable_sql_keyword_sequence(sql, &["SHOW", kind]))
-    {
-        "ON"
-    } else {
-        return false;
-    };
-    // InfluxQL regexes and escapes can hide keywords from a SQL tokenizer
-    // (e.g. /--.*/ looks like a line comment). Check raw text in that case.
-    if sql.contains(['/', '\\', '$']) {
-        let sql = sql.trim_end();
-        return !sql.strip_suffix(';').unwrap_or(sql).contains(';')
-            && !sql
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|word| word.eq_ignore_ascii_case(forbidden))
-            && !sql.match_indices('.').any(|(idx, _)| {
-                let next = sql[idx + 1..].trim_start();
-                next.starts_with('.') || next.starts_with("--") || next.starts_with("/*")
-            });
-    }
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
-        return false;
-    };
-    let mut tokens = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).peekable();
-    while let Some(token) = tokens.next() {
-        match token {
-            Token::SemiColon => return tokens.peek().is_none(),
-            // The SQL scope check recognizes db.rp.measurement but misses db..measurement.
-            Token::Period if matches!(tokens.peek(), Some(Token::Period)) => return false,
-            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(forbidden) => return false,
-            _ => {}
-        }
-    }
-    true
 }
 
 /// Maximum rows returned per statement in a `dbx_execute_batch` call. The batch
@@ -17373,16 +17311,25 @@ mod tests {
             r#"SELECT "into" FROM "cpu" WHERE host = 'a;b';"#,
             r#"SELECT * FROM "metrics"."autogen"."cpu""#,
             "SELECT mean(usage) FROM cpu WHERE host =~ /web.*/ GROUP BY time(5m)",
+            r#"SELECT "into" FROM "autogen"."cpu" WHERE host =~ /web.*/ AND state = 'a;b'"#,
+            r#"SHOW MEASUREMENTS ON "metrics""#,
+            "SHOW MEASUREMENT CARDINALITY",
         ] {
             let result = server.execute_read_only_query(request(Some(sql), None)).await;
             assert_ne!(result.is_error, Some(true), "{sql}: {}", result_text(&result));
         }
         let discovery = server.execute_read_only_query(request(Some("SHOW DATABASES"), None)).await;
         assert_eq!(discovery.structured_content.unwrap()["databases"], json!(["metrics"]));
-        let denied =
-            server.execute_read_only_query(request(Some(r#"SELECT * FROM "other"."autogen"."cpu""#), None)).await;
-        assert!(result_text(&denied).contains("DATABASE_OUT_OF_SCOPE"), "{}", result_text(&denied));
-        assert_eq!(backend.recorded_arguments.lock().unwrap().len(), 6);
+        for sql in [
+            r#"SELECT * FROM "other"."autogen"."cpu""#,
+            "SHOW MEASUREMENTS ON other",
+            r#"SHOW SERIES ON "Metrics""#,
+            "SHOW SHARDS",
+        ] {
+            let denied = server.execute_read_only_query(request(Some(sql), None)).await;
+            assert!(result_text(&denied).contains("DATABASE_OUT_OF_SCOPE"), "{sql}: {}", result_text(&denied));
+        }
+        assert_eq!(backend.recorded_arguments.lock().unwrap().len(), 9);
     }
 
     #[tokio::test]
@@ -17395,12 +17342,12 @@ mod tests {
         let server = DbxMcpServer::with_runtime_options(backend.clone(), McpScope::default(), false);
         for sql in [
             "SELECT mean(usage) INTO rollup FROM cpu GROUP BY time(1h)",
+            "SELECT 1.0INTO rollup FROM cpu WHERE host =~ /web/",
             "SELECT /usage--.*/ iNtO rollup FROM cpu",
             "DELETE FROM cpu",
             "DROP MEASUREMENT cpu",
             "SELECT * FROM cpu; SHOW MEASUREMENTS",
             "SELECT * FROM other..cpu",
-            "SHOW MEASUREMENTS ON other",
             r#"from(bucket: "metrics") |> to(bucket: "other")"#,
         ] {
             let result = server
@@ -17418,6 +17365,49 @@ mod tests {
             assert!(result_text(&result).contains("READ_ONLY_QUERY_REJECTED"), "{sql}: {}", result_text(&result));
         }
         assert!(backend.recorded_arguments.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_query_enforces_influxql_read_only_policies_before_dispatch() {
+        for (connection_read_only, expected) in [(false, "MCP_READ_ONLY"), (true, "CONNECTION_READ_ONLY")] {
+            let mut influx = connection("influx", "InfluxDB", "influxdb", "metrics");
+            influx.read_only = connection_read_only;
+            let backend = Arc::new(FakeBackend {
+                connections: vec![influx],
+                policy: McpGlobalPolicy {
+                    read_only: !connection_read_only,
+                    allow_dangerous_sql: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let server = DbxMcpServer::with_runtime_options(backend.clone(), McpScope::default(), false);
+            let request = |sql: &str| {
+                Parameters(ExecuteQueryRequest {
+                    selector: selector("influx"),
+                    database: None,
+                    sql: Some(sql.into()),
+                    cursor: None,
+                    session_id: None,
+                    cell_char_offset: None,
+                    cell_char_limit: None,
+                    max_rows: None,
+                    timeout_secs: None,
+                })
+            };
+            for sql in [
+                "SELECT mean(usage) INTO rollup FROM cpu GROUP BY time(1h)",
+                r#"from(bucket: "metrics") |> to(bucket: "other")"#,
+            ] {
+                let denied = server.execute_query(request(sql)).await;
+                assert_eq!(denied.is_error, Some(true), "{sql}: {}", result_text(&denied));
+                assert!(result_text(&denied).contains(expected), "{sql}: {}", result_text(&denied));
+            }
+            assert!(backend.recorded_arguments.lock().unwrap().is_empty());
+            let read = server.execute_query(request("SELECT * FROM cpu")).await;
+            assert_ne!(read.is_error, Some(true), "{}", result_text(&read));
+            assert_eq!(backend.recorded_arguments.lock().unwrap().len(), 1);
+        }
     }
 
     /// Client-facing split behind the annotations: `dbx_query` rejects
