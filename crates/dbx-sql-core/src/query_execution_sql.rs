@@ -928,8 +928,13 @@ fn is_write_sql_with_database_type(sql: &str, database_type: Option<DatabaseType
     if database_type == Some(DatabaseType::SqlServer) && is_sqlserver_plan_capture_set(sql) {
         return false;
     }
-    if database_type.is_some_and(|database_type| has_dialect_specific_write(sql, database_type)) {
-        return true;
+    if let Some(db) = database_type {
+        let dialect_write = has_dialect_specific_write(sql, db);
+        // InfluxQL checks the entire statement. A second SQL keyword scan
+        // would mistake words in regex literals for commands.
+        if dialect_write || db == DatabaseType::InfluxDb {
+            return dialect_write;
+        }
     }
 
     // The untyped helper remains conservative for MySQL executable comments.
@@ -3239,6 +3244,11 @@ mod tests {
             ("SHOW CONTINUOUS QUERIES", true),
             ("SHOW MEASUREMENTS ON metrics", true),
             ("SELECT 1.0INTO rollup FROM cpu WHERE host =~ /web/", false),
+            (r"SELECT /a\\/, / INTO x FROM cpu WHERE host =~ /web/", false),
+            (r"SELECT /a\\/, / FROM cpu WHERE host =~ /delete/", true),
+            ("SELECT * FROM cpu WHERE host =~ /delete/", true),
+            ("/* metric */ SELECT * FROM cpu -- latest", true),
+            ("SELECT mean(v) /* target */ INTO x FROM cpu", false),
             ("SELECT mean(value) INTO rollup FROM cpu", false),
             ("SELECT /usage--.*/ iNtO rollup FROM cpu", false),
             (r#"from(bucket: "metrics") |> to(bucket: "other")"#, false),

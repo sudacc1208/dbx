@@ -17314,6 +17314,8 @@ mod tests {
             r#"SELECT "into" FROM "autogen"."cpu" WHERE host =~ /web.*/ AND state = 'a;b'"#,
             r#"SHOW MEASUREMENTS ON "metrics""#,
             "SHOW MEASUREMENT CARDINALITY",
+            "SELECT * FROM cpu WHERE host =~ /delete/",
+            "SELECT * FROM cpu -- latest",
         ] {
             let result = server.execute_read_only_query(request(Some(sql), None)).await;
             assert_ne!(result.is_error, Some(true), "{sql}: {}", result_text(&result));
@@ -17329,7 +17331,7 @@ mod tests {
             let denied = server.execute_read_only_query(request(Some(sql), None)).await;
             assert!(result_text(&denied).contains("DATABASE_OUT_OF_SCOPE"), "{sql}: {}", result_text(&denied));
         }
-        assert_eq!(backend.recorded_arguments.lock().unwrap().len(), 9);
+        assert_eq!(backend.recorded_arguments.lock().unwrap().len(), 11);
     }
 
     #[tokio::test]
@@ -17343,6 +17345,7 @@ mod tests {
         for sql in [
             "SELECT mean(usage) INTO rollup FROM cpu GROUP BY time(1h)",
             "SELECT 1.0INTO rollup FROM cpu WHERE host =~ /web/",
+            r"SELECT /a\\/, / INTO x FROM cpu WHERE host =~ /web/",
             "SELECT /usage--.*/ iNtO rollup FROM cpu",
             "DELETE FROM cpu",
             "DROP MEASUREMENT cpu",
@@ -17397,6 +17400,7 @@ mod tests {
             };
             for sql in [
                 "SELECT mean(usage) INTO rollup FROM cpu GROUP BY time(1h)",
+                r"SELECT /a\\/, / INTO x FROM cpu WHERE host =~ /web/",
                 r#"from(bucket: "metrics") |> to(bucket: "other")"#,
             ] {
                 let denied = server.execute_query(request(sql)).await;
